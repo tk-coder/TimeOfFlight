@@ -5,4 +5,4 @@ Distance sensor: VL53L0X
 Display Adafruit_SSD1306
 Arduino Uno or similar
 
-Autodetect start and stop and shows speed after stop.
+Autodetects start and stop and shows speed after stop.
