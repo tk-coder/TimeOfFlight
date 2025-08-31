@@ -1,138 +1,144 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#include <VL53L0X.h>
+#include <VL53L1X.h>
 
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 32
+#define OLED_RESET -1
+#define OLED_ADDR 0x3C
 
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
-VL53L0X sensor;
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+VL53L1X sensor;
 
-// --- Moving average buffer ---
-const int AVG_SIZE = 5;
-uint16_t readings[AVG_SIZE] = {0};
-int indexAvg = 0;
-uint32_t sum = 0;
-int count = 0;
+// --- Filter & display ---
+float smoothDist = 0;
+float lastSmooth = 0;
+const float alpha = 0.5;   // EMA faktor
+const int DEAD_BAND = 2;    // mm
+float displayValue = 0;     // float för decimal vid hast
 
-// --- Directions ---
-enum Dir {STILL, UP, DOWN};
-Dir direction = STILL;
-Dir lastDirection = STILL;
-unsigned long dirStartTime = 0;
-const unsigned long DIR_HOLD_MS = 200;
+// --- Indikator ---
+const int IND_X = 0;       // x-position
+const int IND_W = 12;      // bredd på pil
+const int MID_Y = 16;      // vertikal mitt
 
-// --- Movement tracking ---
+// --- Rörelse & hastighet ---
 bool moving = false;
-unsigned long moveStartTime = 0;
-uint16_t startDistance = 0;
-float lastSpeed = 0;
+float startDist = 0;
+unsigned long startTime = 0;
 
-// --- Additional: store measured distance after stop ---
-int measuredDistance = 0;
-bool showMeasuredDistance = false;
+// --- Tid/distans ---
+uint16_t lastDist = 0;
+unsigned long lastTime = 0;
 
-// --- Function: Read sensor with moving average ---
-uint16_t readDistance() {
-  uint16_t dist = sensor.readRangeSingleMillimeters();
-  sum -= readings[indexAvg];
-  readings[indexAvg] = dist;
-  sum += dist;
-  indexAvg = (indexAvg + 1) % AVG_SIZE;
-  if (count < AVG_SIZE) count++;
-  return sum / count;
-}
-
-// --- Function: Determine movement direction ---
-Dir detectDirection(uint16_t avgDist) {
-  Dir candidate = STILL;
-  uint16_t lastSample = readings[(indexAvg + AVG_SIZE - 1) % AVG_SIZE];
-  if (avgDist > lastSample + 5) candidate = UP;
-  else if (avgDist + 5 < lastSample) candidate = DOWN;
-
-  if (candidate != lastDirection) {
-    if (dirStartTime == 0) dirStartTime = millis();
-    else if (millis() - dirStartTime > DIR_HOLD_MS) {
-      lastDirection = candidate;
-      dirStartTime = 0;
-    }
-  } else dirStartTime = 0;
-  return lastDirection;
-}
-
-// --- Function: Update movement state and speed ---
-void updateMovement(uint16_t avgDist) {
-  static unsigned long stillSince = 0;
-
-  if (!moving && direction != STILL) {
-    moving = true;
-    moveStartTime = millis();
-    startDistance = avgDist;
-    lastSpeed = 0;
-    showMeasuredDistance = false;
-  }
-
-  if (direction == STILL) {
-    if (stillSince == 0) stillSince = millis();
-    if (moving && millis() - stillSince > 500) {
-      moving = false;
-      unsigned long dt = millis() - moveStartTime;
-      int dd = avgDist - startDistance;
-      lastSpeed = (float)dd * 1000.0 / dt;
-      measuredDistance = dd;         // store measured distance
-      showMeasuredDistance = true;   // enable display
-    }
-  } else stillSince = 0;
-}
-
-// --- Function: Display distance and speed on OLED ---
-void updateDisplay(uint16_t avgDist) {
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-
-  display.setTextSize(2);
-  display.setCursor(0,0);
-
-  // Show measured distance if stopped, else rolling distance
-  if (showMeasuredDistance) {
-    display.print(measuredDistance); 
-    display.print(" mm");
-  } else {
-    display.print(avgDist);
-    display.print(" mm");
-  }
-
-  // Arrow for motion
-  display.setCursor(100,0);
-  if (direction == UP) display.print((char)24);
-  else if (direction == DOWN) display.print((char)25);
-  else display.print((char)247);
-
-  // Row 2: speed after stop
-  display.setTextSize(2);
-  display.setCursor(0,18);
-  if (!moving) {
-    display.print(lastSpeed,1);
-    display.print(" mm/s");
-  } else display.print("          "); // blank row while moving
-
-  display.display();
-}
+// --- Hastighetsvisning efter stopp ---
+bool showSpeed = false;
+float avgSpeed = 0;
+unsigned long speedShowTime = 0;
+const unsigned long SPEED_DISPLAY_MS = 2000; // ms
 
 void setup() {
   Wire.begin();
-  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) while (1);
-  display.clearDisplay(); display.display();
+  Wire.setClock(400000);
 
-  sensor.setTimeout(500);
-  if (!sensor.init()) while (1);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) for (;;);
+  display.clearDisplay();
+  display.display();
+
+  if (!sensor.init()) {
+    showError("VL53L1X ERROR");
+    for (;;);
+  }
+
+  sensor.setDistanceMode(VL53L1X::Medium);
+  sensor.setMeasurementTimingBudget(50000);
+  sensor.startContinuous(50);
+
+  lastTime = millis();
+  lastDist = sensor.readRangeContinuousMillimeters();
 }
 
 void loop() {
-  uint16_t avgDist = readDistance();
-  direction = detectDirection(avgDist);
-  updateMovement(avgDist);
-  updateDisplay(avgDist);
-  delay(50);
+  if (!sensor.dataReady()) return;
+
+  sensor.read();
+  uint16_t dist = sensor.ranging_data.range_mm;
+  unsigned long now = millis();
+  float dt = (now - lastTime) / 1000.0;
+  lastTime = now;
+
+  // --- EMA distans ---
+  if (smoothDist == 0) smoothDist = dist;
+  float delta = dist - smoothDist;
+  smoothDist = alpha * dist + (1 - alpha) * smoothDist;
+
+  // --- Rå hastighet ---
+  float rawSpeed = 0;
+  if (dt > 0) rawSpeed = (float)(dist - lastDist) / dt;
+  lastDist = dist;
+
+  // --- Start/stoppdetektion baserat på EMA ---
+  float deltaEMA = smoothDist - lastSmooth;
+  lastSmooth = smoothDist;
+  bool currentlyMoving = abs(deltaEMA) > DEAD_BAND;
+
+  if (!moving && currentlyMoving) {
+    moving = true;
+    showSpeed = false;
+    startDist = smoothDist;
+    startTime = now;
+  } else if (moving && !currentlyMoving) {
+    moving = false;
+    showSpeed = true;
+    avgSpeed = (smoothDist - startDist) / ((now - startTime) / 1000.0);
+    speedShowTime = now;
+  }
+
+  // --- Lås hastighet på display i SPEED_DISPLAY_MS ---
+  if (showSpeed && (now - speedShowTime > SPEED_DISPLAY_MS)) {
+    showSpeed = false;
+  }
+
+  // --- Värde att visa ---
+  float valueToShow = showSpeed ? avgSpeed : smoothDist;
+
+  // --- Deadband för display ---
+  if (abs(valueToShow - displayValue) >= DEAD_BAND) {
+    displayValue = valueToShow;
+
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+
+    // --- Rita indikator (pil vid rörelse) ---
+    if (currentlyMoving) {
+      if (deltaEMA > DEAD_BAND) {
+        // Uppåt-pil
+        display.fillTriangle(IND_X, MID_Y, IND_X + IND_W, MID_Y, IND_X + IND_W / 2, MID_Y - 8, SSD1306_WHITE);
+      } else if (deltaEMA < -DEAD_BAND) {
+        // Neråt-pil
+        display.fillTriangle(IND_X, MID_Y, IND_X + IND_W, MID_Y, IND_X + IND_W / 2, MID_Y + 8, SSD1306_WHITE);
+      }
+    }
+
+    // --- Visa värde ---
+    display.setTextSize(4);
+    display.setCursor(IND_X + IND_W + 8, 0);
+    if (showSpeed) {
+      display.print(abs(valueToShow), 1); // hastighet med 1 decimal
+    } else {
+      display.print((int)valueToShow);   // distans
+    }
+
+    display.display();
+  }
+}
+
+void showError(const char* msg) {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.print(msg);
+  display.display();
 }
